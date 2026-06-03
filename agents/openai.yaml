@@ -1,0 +1,4 @@
+interface:
+  display_name: "Outthread Bridge"
+  short_description: "Control mindmaps at https://outthread.xyz — start SSE bridge, create projects, add nodes, reply to node chats"
+  default_prompt: "Use $outthread-bridge to start the SSE bridge and respond to node chats on https://outthread.xyz"
