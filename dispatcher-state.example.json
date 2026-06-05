@@ -1,0 +1,13 @@
+{
+  "workerId": "codex-dispatcher-12345",
+  "threadId": "019e9465-6f44-75c3-a392-2f3f9a99fab4",
+  "bridgeBase": "http://127.0.0.1:3999",
+  "command": "your-codex-runner-command",
+  "activeRequestId": null,
+  "activeSequence": null,
+  "activeNodeId": null,
+  "claimedAt": null,
+  "lastCompletedRequestId": null,
+  "lastError": null,
+  "updatedAt": "2026-06-05T00:00:00.000Z"
+}

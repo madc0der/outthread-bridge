@@ -1,0 +1,8 @@
+{
+  "content": "I added two child nodes under the current topic.",
+  "actions": [
+    { "type": "addNode", "label": "Child A", "parentId": "root" },
+    { "type": "addNode", "label": "Child B", "parentId": "root" },
+    { "type": "addEdge", "source": "root", "target": "child-a-id" }
+  ]
+}

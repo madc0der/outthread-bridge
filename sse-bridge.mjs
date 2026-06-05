@@ -1,224 +1,531 @@
-import fs from "node:fs";
-import http from "node:http";
+import { spawn } from "node:child_process";
 
-const BASE_URL = "https://outthread.xyz";
-
-const [projectId, apiKey, bridgePort = "3999"] = process.argv.slice(2);
-const pidFile = `${process.env.TEMP || "."}\\sse-bridge-${projectId}.pid`;
-const logFile = `${process.env.TEMP || "."}\\sse-bridge-${projectId}.log`;
+const BASE_URL = process.env.OUTTHREAD_BASE_URL || "https://outthread.xyz";
+const [projectId, apiKey] = process.argv.slice(2);
+const reconnectDelayMs = Number.parseInt(process.env.OUTTHREAD_SSE_RECONNECT_DELAY_MS || "2000", 10);
+const mcpServerCommand = process.env.CODEX_MCP_SERVER_CMD || "codex";
+const mcpServerArgs = parseServerArgs();
+const protocolVersion = process.env.CODEX_MCP_PROTOCOL_VERSION || "2024-11-05";
 
 if (!projectId || !apiKey) {
-  console.error("Usage: node sse-bridge.mjs <projectId> <apiKey> [bridgePort]");
-  console.error("  baseUrl is hardcoded to " + BASE_URL);
+  console.error("Usage: node sse-bridge.mjs <projectId> <apiKey>");
+  console.error(`  baseUrl defaults to ${BASE_URL}`);
   process.exit(1);
 }
 
-let pendingChats = [];
-let sseClients = [];
+let shuttingDown = false;
+let inFlightRequestId = null;
+let mcpClient = null;
 
-function log(msg) {
-  const line = `${new Date().toISOString()} ${msg}`;
-  console.log(line);
-  fs.appendFileSync(logFile, line + "\n");
+function now() {
+  return new Date().toISOString();
 }
 
-function savePid() {
-  fs.writeFileSync(pidFile, String(process.pid));
+function log(message) {
+  process.stdout.write(`${now()} ${message}\n`);
 }
 
-function broadcastEvent(event, data) {
-  const msg = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
-  for (const client of sseClients) {
-    try { client.write(msg); } catch (e) { /* ignore */ }
+function sleep(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+function parseServerArgs() {
+  if (process.env.CODEX_MCP_SERVER_ARGS_JSON) {
+    const parsed = JSON.parse(process.env.CODEX_MCP_SERVER_ARGS_JSON);
+    return Array.isArray(parsed) ? parsed : [String(parsed)];
   }
+
+  if (process.env.CODEX_MCP_SERVER_ARGS) {
+    return process.env.CODEX_MCP_SERVER_ARGS.split(/\s+/).filter(Boolean);
+  }
+
+  return ["mcp-server"];
 }
 
-async function replyToWebapp(requestId, content) {
+function buildJsonLine(message) {
+  return `${JSON.stringify(message)}\n`;
+}
+
+function stripCodeFences(text) {
+  const trimmed = text.trim();
+  if (!trimmed.startsWith("```")) return trimmed;
+
+  const lines = trimmed.split(/\r?\n/);
+  if (lines.length < 3) return trimmed;
+
+  const firstFence = lines[0].trim();
+  const lastFence = lines[lines.length - 1].trim();
+  if (!firstFence.startsWith("```") || lastFence !== "```") return trimmed;
+
+  return lines.slice(1, -1).join("\n").trim();
+}
+
+function buildPrompt(chat) {
+  const history = Array.isArray(chat.messages)
+    ? chat.messages.map(message => `${message.role || "unknown"}: ${message.content || ""}`).join("\n")
+    : "";
+
+  return [
+    "You are handling one Outthread node chat.",
+    "Reply only for this chat.",
+    "Return plain text, or JSON with this exact shape:",
+    '{"content":"reply text","actions":[{"type":"addNode","label":"...","parentId":"..."},{"type":"addEdge","source":"...","target":"..."}]}',
+    "Do not wrap JSON in markdown fences.",
+    "",
+    `requestId: ${chat.requestId || ""}`,
+    `projectId: ${chat.projectId || ""}`,
+    `nodeId: ${chat.nodeId || ""}`,
+    `nodeLabel: ${chat.nodeLabel || ""}`,
+    `subtreeSummary: ${chat.subtreeSummary || "(none)"}`,
+    "",
+    "Conversation:",
+    history || "(no messages)"
+  ].join("\n");
+}
+
+function parseReplyPayload(rawText) {
+  const text = stripCodeFences(String(rawText || "")).trim();
+  if (!text) {
+    throw new Error("codex-reply-empty");
+  }
+
   try {
-    const res = await fetch(`${BASE_URL}/api/v1/chat/respond`, {
-      method: "POST",
-      headers: { authorization: `Bearer ${apiKey}`, "content-type": "application/json" },
-      body: JSON.stringify({ requestId, content })
-    });
-    const text = await res.text();
-    if (!res.ok) log(`respond-error requestId=${requestId} status=${res.status} body=${text}`);
-    else log(`responded requestId=${requestId} status=${res.status}`);
-    return res.ok;
-  } catch (err) {
-    log(`respond-fetch-error ${err.message}`);
+    const parsed = JSON.parse(text);
+    if (typeof parsed === "string") {
+      return { content: parsed.trim(), actions: [] };
+    }
+
+    if (parsed && typeof parsed === "object") {
+      const content = typeof parsed.content === "string" ? parsed.content.trim() : "";
+      const actions = Array.isArray(parsed.actions) ? parsed.actions : [];
+      if (!content) {
+        throw new Error("codex-json-missing-content");
+      }
+      return { content, actions };
+    }
+  } catch (error) {
+    if (error instanceof SyntaxError) {
+      return { content: text, actions: [] };
+    }
+    throw error;
+  }
+
+  return { content: text, actions: [] };
+}
+
+async function proxyOutthread(path, method = "GET", body = undefined) {
+  const headers = { authorization: `Bearer ${apiKey}` };
+  if (body !== undefined) headers["content-type"] = "application/json";
+
+  const response = await fetch(`${BASE_URL}${path}`, {
+    method,
+    headers,
+    body: body === undefined ? undefined : JSON.stringify(body)
+  });
+
+  const raw = await response.text();
+  return { ok: response.ok, status: response.status, raw };
+}
+
+async function replyToOutthread(requestId, payload) {
+  const response = await proxyOutthread("/api/v1/chat/respond", "POST", {
+    requestId,
+    content: payload.content
+  });
+
+  if (!response.ok) {
+    log(`outthread-reply-error requestId=${requestId} status=${response.status} body=${response.raw}`);
+  } else {
+    log(`outthread-replied requestId=${requestId} status=${response.status}`);
+  }
+
+  return response;
+}
+
+async function executeAction(action, projectId) {
+  if (!action || typeof action !== "object") {
     return false;
   }
-}
 
-async function executeAction(action) {
   if (action.type === "addNode") {
-    const res = await fetch(`${BASE_URL}/api/v1/projects/${projectId}/nodes`, {
-      method: "POST",
-      headers: { authorization: `Bearer ${apiKey}`, "content-type": "application/json" },
-      body: JSON.stringify({ label: action.label, parentId: action.parentId, description: action.description || "", position: action.position || { x: 0, y: 0 } })
+    const response = await proxyOutthread(`/api/v1/projects/${projectId}/nodes`, "POST", {
+      label: action.label,
+      parentId: action.parentId,
+      description: action.description || "",
+      position: action.position || { x: 0, y: 0 }
     });
-    const text = await res.text();
-    log(`action-addNode label="${action.label}" parent=${action.parentId} status=${res.status}`);
-    return res.ok ? JSON.parse(text) : null;
+    log(`action-addNode label="${action.label}" parent=${action.parentId} status=${response.status}`);
+    return response.ok;
   }
+
   if (action.type === "addEdge") {
-    const res = await fetch(`${BASE_URL}/api/v1/projects/${projectId}/edges`, {
-      method: "POST",
-      headers: { authorization: `Bearer ${apiKey}`, "content-type": "application/json" },
-      body: JSON.stringify({ source: action.source, target: action.target })
+    const response = await proxyOutthread(`/api/v1/projects/${projectId}/edges`, "POST", {
+      source: action.source,
+      target: action.target
     });
-    const text = await res.text();
-    log(`action-addEdge source=${action.source} target=${action.target} status=${res.status}`);
-    return res.ok;
+    log(`action-addEdge source=${action.source} target=${action.target} status=${response.status}`);
+    return response.ok;
   }
+
   log(`action-unknown type=${action.type}`);
   return false;
 }
 
-function handleIncomingChat(payload) {
-  pendingChats.push(payload);
-  log(`incoming requestId=${payload.requestId} node=${payload.nodeId} label=${payload.nodeLabel}`);
-  broadcastEvent("chat.message", payload);
-}
+function createMcpClient() {
+  let child = null;
+  let bufferId = 1;
+  let initialized = false;
+  let closed = false;
+  let readyPromise = null;
+  let activeThreadId = null;
+  const pendingRequests = new Map();
 
-async function handleReply(requestId, reply) {
-  const idx = pendingChats.findIndex(c => c.requestId === requestId);
-  if (idx === -1) { log(`reply-unknown requestId=${requestId}`); return false; }
-  pendingChats.splice(idx, 1);
-  if (reply.actions) {
-    for (const action of reply.actions) await executeAction(action);
+  function rejectAll(error) {
+    for (const { reject, timer } of pendingRequests.values()) {
+      clearTimeout(timer);
+      reject(error);
+    }
+    pendingRequests.clear();
   }
-  if (reply.content) return replyToWebapp(requestId, reply.content);
-  return true;
-}
 
-function startHttpServer() {
-  const server = http.createServer((req, res) => {
-    const url = new URL(req.url, `http://localhost:${bridgePort}`);
-    const path = url.pathname;
+  function disconnect(error) {
+    initialized = false;
+    readyPromise = null;
+    if (child) {
+      child.off("close", onClose);
+      child.off("exit", onClose);
+      child.off("error", onError);
+      try {
+        child.kill();
+      } catch {
+        // Best effort only.
+      }
+      child = null;
+    }
+    rejectAll(error || new Error("mcp-disconnected"));
+  }
 
-    if (path === "/health" && req.method === "GET") {
-      res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ ok: true, projectId, pendingChats: pendingChats.length, sseClients: sseClients.length }));
-      return;
+  function extractToolResult(response) {
+    const content = response.result?.structuredContent?.content
+      || response.result?.content?.find?.(part => part && part.type === "text")?.text
+      || "";
+    const threadId = response.result?.structuredContent?.threadId
+      || response.result?.threadId
+      || null;
+    return { content, threadId };
+  }
+
+  function onClose() {
+    if (closed) return;
+    disconnect(new Error("mcp-closed"));
+  }
+
+  function onError(error) {
+    if (closed) return;
+    disconnect(error);
+  }
+
+  function ensureChild() {
+    if (child?.exitCode === null && child?.signalCode === null && child.stdin?.writable) {
+      return child;
     }
 
-    if (path === "/events" && req.method === "GET") {
-      res.writeHead(200, {
-        "Content-Type": "text/event-stream",
-        "Cache-Control": "no-cache",
-        "Connection": "keep-alive",
-        "Access-Control-Allow-Origin": "*"
-      });
-      res.write(`event: connected\ndata: ${JSON.stringify({ projectId })}\n\n`);
-      sseClients.push(res);
-      req.on("close", () => { sseClients = sseClients.filter(c => c !== res); log("sse-client-disconnected"); });
-      log("sse-client-connected");
-      return;
-    }
+    child = spawn(mcpServerCommand, mcpServerArgs, {
+      stdio: ["pipe", "pipe", "pipe"],
+      windowsHide: true,
+      shell: process.platform === "win32"
+    });
 
-    if (path === "/reply" && req.method === "POST") {
-      let body = "";
-      req.on("data", chunk => body += chunk);
-      req.on("end", async () => {
+    child.stderr.on("data", chunk => {
+      const text = chunk.toString("utf8").trim();
+      if (text) log(`mcp-stderr ${text}`);
+    });
+
+    let stdoutBuffer = "";
+
+    child.stdout.on("data", chunk => {
+      stdoutBuffer += chunk.toString("utf8");
+
+      while (true) {
+        const newlineIndex = stdoutBuffer.indexOf("\n");
+        if (newlineIndex === -1) break;
+
+        const rawLine = stdoutBuffer.slice(0, newlineIndex).trim();
+        stdoutBuffer = stdoutBuffer.slice(newlineIndex + 1);
+        if (!rawLine) continue;
+
         try {
-          const data = JSON.parse(body);
-          if (!data.requestId) { res.writeHead(400); res.end('{"error":"missing requestId"}'); return; }
-          const ok = await handleReply(data.requestId, data);
-          res.writeHead(ok ? 200 : 404);
-          res.end(JSON.stringify({ ok }));
-        } catch (e) {
-          res.writeHead(400);
-          res.end(JSON.stringify({ error: e.message }));
+          handleMessage(JSON.parse(rawLine));
+        } catch (error) {
+          log(`mcp-parse-error ${error.message}`);
         }
+      }
+    });
+
+    child.once("close", onClose);
+    child.once("exit", onClose);
+    child.once("error", onError);
+
+    return child;
+  }
+
+  function handleMessage(message) {
+    if (!message || typeof message !== "object") return;
+
+    if (typeof message.id !== "undefined") {
+      const pending = pendingRequests.get(message.id);
+      if (!pending) return;
+      pendingRequests.delete(message.id);
+      clearTimeout(pending.timer);
+      pending.resolve(message);
+    }
+  }
+
+  async function sendRequest(method, params, { timeoutMs = 30000 } = {}) {
+    const proc = ensureChild();
+    if (!proc.stdin.writable) {
+      throw new Error("mcp-stdin-unavailable");
+    }
+
+    const requestId = bufferId++;
+    const request = {
+      jsonrpc: "2.0",
+      id: requestId,
+      method,
+      params
+    };
+
+    return await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        pendingRequests.delete(requestId);
+        reject(new Error(`mcp-timeout:${method}`));
+      }, timeoutMs);
+
+      pendingRequests.set(requestId, { resolve, reject, timer });
+      proc.stdin.write(buildJsonLine(request));
+    });
+  }
+
+  async function ensureReady() {
+    if (initialized) {
+      return;
+    }
+
+    if (!readyPromise) {
+      readyPromise = (async () => {
+        const proc = ensureChild();
+        if (!proc.stdin.writable) {
+          throw new Error("mcp-stdin-unavailable");
+        }
+
+        const reply = await sendRequest("initialize", {
+          protocolVersion,
+          capabilities: {},
+          clientInfo: {
+            name: "outthread-reactive-bridge",
+            version: "1.0.0"
+          }
+        });
+
+        if (!reply.result) {
+          throw new Error("mcp-initialize-failed");
+        }
+
+        initialized = true;
+      })().catch(error => {
+        readyPromise = null;
+        throw error;
       });
-      return;
     }
 
-    if (path.startsWith("/api/") && req.method !== "GET") {
-      let body = "";
-      req.on("data", chunk => body += chunk);
-      req.on("end", async () => {
-        try {
-          const targetUrl = `${BASE_URL}${path}`;
-          const headers = { authorization: `Bearer ${apiKey}`, "content-type": "application/json" };
-          const fetchRes = await fetch(targetUrl, { method: req.method, headers, body: body || undefined });
-          const text = await fetchRes.text();
-          res.writeHead(fetchRes.status, { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" });
-          res.end(text);
-        } catch (e) {
-          res.writeHead(502);
-          res.end(JSON.stringify({ error: e.message }));
+    return readyPromise;
+  }
+
+  async function invokeCodexTool(toolName, prompt, threadId = null) {
+    const args = { prompt };
+    if (threadId) {
+      args.threadId = threadId;
+    }
+
+    const response = await sendRequest("tools/call", {
+      name: toolName,
+      arguments: args
+    });
+
+    if (response.error) {
+      throw new Error(typeof response.error === "string" ? response.error : JSON.stringify(response.error));
+    }
+
+    return extractToolResult(response);
+  }
+
+  async function callCodex(prompt) {
+    await ensureReady();
+
+    if (activeThreadId) {
+      try {
+        const result = await invokeCodexTool("codex-reply", prompt, activeThreadId);
+        if (result.threadId) {
+          activeThreadId = result.threadId;
         }
-      });
-      return;
-    }
-
-    if (path.startsWith("/api/") && req.method === "GET") {
-      const targetUrl = `${BASE_URL}${path}`;
-      fetch(targetUrl, { headers: { authorization: `Bearer ${apiKey}` } })
-        .then(fetchRes => fetchRes.text())
-        .then(text => { res.writeHead(200, { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" }); res.end(text); })
-        .catch(e => { res.writeHead(502); res.end(JSON.stringify({ error: e.message })); });
-      return;
-    }
-
-    res.writeHead(404);
-    res.end(JSON.stringify({ error: "not found", paths: ["GET /health", "GET /events", "POST /reply", "POST /api/*"] }));
-  });
-
-  const port = parseInt(bridgePort);
-  server.listen(port, "127.0.0.1", () => log(`http-server listening on http://127.0.0.1:${port}`));
-  return server;
-}
-
-async function listenWebapp() {
-  log(`connecting to webapp project=${projectId}`);
-  const res = await fetch(`${BASE_URL}/api/v1/sse?projectId=${projectId}`, {
-    headers: { authorization: `Bearer ${apiKey}` }
-  });
-  log(`webapp-sse status=${res.status}`);
-  if (!res.ok || !res.body) throw new Error(`SSE connection failed: ${res.status}`);
-
-  const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
-  let buffer = "";
-  let eventName = "message";
-  let dataLines = [];
-
-  while (true) {
-    const { value, done } = await reader.read();
-    if (done) throw new Error("Webapp SSE stream closed");
-
-    buffer += value;
-    const lines = buffer.split(/\r?\n/);
-    buffer = lines.pop() || "";
-
-    for (const line of lines) {
-      if (line.startsWith("event:")) eventName = line.slice(6).trim();
-      else if (line.startsWith("data:")) dataLines.push(line.slice(5).trim());
-      else if (line.trim() === "") {
-        if (eventName === "chat.message" && dataLines.length) {
-          handleIncomingChat(JSON.parse(dataLines.join("\n")));
-        } else if (eventName === "connected") {
-          log(`webapp-connected ${dataLines.join(" ")}`);
-        } else if (eventName === "graph.node.added") {
-          log(`graph.node.added ${dataLines.join(" ")}`);
-        }
-        eventName = "message";
-        dataLines = [];
+        return result.content;
+      } catch (error) {
+        log(`codex-reply-fallback ${error?.message || error}`);
+        activeThreadId = null;
       }
     }
+
+    const result = await invokeCodexTool("codex", prompt);
+    if (result.threadId) {
+      activeThreadId = result.threadId;
+    }
+    return result.content;
+  }
+
+  function close() {
+    closed = true;
+    disconnect(new Error("mcp-closed"));
+  }
+
+  return {
+    ensureReady,
+    callCodex,
+    close
+  };
+}
+
+async function processChatMessage(chat) {
+  const requestId = chat?.requestId;
+  if (!requestId) {
+    log("chat-skip missing-requestId");
+    return;
+  }
+
+  if (inFlightRequestId) {
+    log(`chat-skip busy current=${inFlightRequestId} incoming=${requestId}`);
+    return;
+  }
+
+  inFlightRequestId = requestId;
+  log(`chat-received requestId=${requestId} node=${chat.nodeId || ""} label=${chat.nodeLabel || ""}`);
+
+  try {
+    if (!mcpClient) {
+      mcpClient = createMcpClient();
+    }
+
+    const prompt = buildPrompt(chat);
+    const rawReply = await mcpClient.callCodex(prompt);
+    const payload = parseReplyPayload(rawReply);
+    const replyResult = await replyToOutthread(requestId, payload);
+    if (replyResult.ok && Array.isArray(payload.actions)) {
+      for (const action of payload.actions) {
+        const actionOk = await executeAction(action, projectId);
+        if (!actionOk) {
+          log(`action-failed requestId=${requestId} type=${action?.type || "unknown"}`);
+        }
+      }
+    }
+  } catch (error) {
+    log(`chat-error requestId=${requestId} message=${error?.message || error}`);
+  } finally {
+    if (inFlightRequestId === requestId) {
+      inFlightRequestId = null;
+    }
   }
 }
+
+async function listenToOutthreadSse() {
+  const url = `${BASE_URL}/api/v1/sse?projectId=${projectId}`;
+  while (!shuttingDown) {
+    try {
+      log(`sse-connecting url=${url}`);
+      const response = await fetch(url, {
+        headers: { authorization: `Bearer ${apiKey}` }
+      });
+
+      if (!response.ok || !response.body) {
+        throw new Error(`sse-connect-failed:${response.status}`);
+      }
+
+      log(`sse-connected status=${response.status}`);
+
+      const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+      let buffer = "";
+      let eventName = "message";
+      let dataLines = [];
+
+      while (!shuttingDown) {
+        const { value, done } = await reader.read();
+        if (done) {
+          throw new Error("sse-stream-closed");
+        }
+
+        buffer += value;
+        const lines = buffer.split(/\r?\n/);
+        buffer = lines.pop() || "";
+
+        for (const line of lines) {
+          if (line.startsWith("event:")) {
+            eventName = line.slice(6).trim();
+            continue;
+          }
+
+          if (line.startsWith("data:")) {
+            dataLines.push(line.slice(5).trim());
+            continue;
+          }
+
+          if (line.trim() === "") {
+            if (eventName === "chat.message" && dataLines.length > 0) {
+              try {
+                const chat = JSON.parse(dataLines.join("\n"));
+                void processChatMessage(chat);
+              } catch (error) {
+                log(`chat-parse-error ${error.message}`);
+              }
+            }
+
+            eventName = "message";
+            dataLines = [];
+          }
+        }
+      }
+    } catch (error) {
+      if (shuttingDown) break;
+      log(`sse-error ${error?.message || error}`);
+      await sleep(reconnectDelayMs);
+    }
+  }
+}
+
+async function shutdown() {
+  shuttingDown = true;
+  if (mcpClient) {
+    mcpClient.close();
+    mcpClient = null;
+  }
+}
+
+process.on("SIGINT", () => {
+  shutdown().finally(() => process.exit(0));
+});
+
+process.on("SIGTERM", () => {
+  shutdown().finally(() => process.exit(0));
+});
 
 async function main() {
-  savePid();
-  log(`bridge starting projectId=${projectId} bridgePort=${bridgePort}`);
-  startHttpServer();
-  while (true) {
-    try { await listenWebapp(); }
-    catch (err) { log(`webapp-sse-error ${err?.stack || err}`); await new Promise(r => setTimeout(r, 2000)); }
-  }
+  log(`bridge-start projectId=${projectId} baseUrl=${BASE_URL}`);
+  log(`mcp-server command=${mcpServerCommand} args=${JSON.stringify(mcpServerArgs)}`);
+  mcpClient = createMcpClient();
+  void mcpClient.ensureReady().catch(error => {
+    log(`mcp-warmup-error ${error?.message || error}`);
+  });
+  await listenToOutthreadSse();
 }
 
-main();
+main().catch(error => {
+  log(`bridge-fatal ${error?.stack || error}`);
+  process.exitCode = 1;
+});
