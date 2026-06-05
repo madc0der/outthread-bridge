@@ -69,8 +69,11 @@ function buildPrompt(chat) {
     "You are handling one Outthread node chat.",
     "Reply only for this chat.",
     "Return plain text, or JSON with this exact shape:",
-    '{"content":"reply text","actions":[{"type":"addNode","label":"...","parentId":"..."},{"type":"addEdge","source":"...","target":"..."}]}',
+    '{"content":"reply text","actions":[{"type":"addNode","label":"...","parentId":"..."},{"type":"addEdge","source":"...","target":"..."},{"type":"clearMindmap"},{"type":"replaceMindmap","mindmap":{...}},{"type":"deleteProject"}]}',
     "Do not wrap JSON in markdown fences.",
+    "Use clearMindmap to wipe the current project's mindmap data before rebuilding.",
+    "Use replaceMindmap to set the full mindmap payload for the current project.",
+    "Use deleteProject only when the whole project should be removed.",
     "",
     `requestId: ${chat.requestId || ""}`,
     `projectId: ${chat.projectId || ""}`,
@@ -113,6 +116,46 @@ function parseReplyPayload(rawText) {
   return { content: text, actions: [] };
 }
 
+function normalizeAction(action) {
+  if (!action || typeof action !== "object") {
+    return null;
+  }
+
+  const type = String(action.type || "").trim();
+  if (!type) {
+    return null;
+  }
+
+  if (type === "clearMindmap" || type === "deleteMindmap") {
+    return { type: "clearMindmap" };
+  }
+
+  if (type === "replaceMindmap" || type === "createMindmap") {
+    const mindmap = action.mindmap ?? action.mindmapData ?? action.data ?? action.value ?? null;
+    return { type: "replaceMindmap", mindmap };
+  }
+
+  if (type === "deleteProject") {
+    return { type: "deleteProject" };
+  }
+
+  if (type === "addNode") {
+    return {
+      type,
+      label: action.label,
+      parentId: action.parentId,
+      description: action.description,
+      position: action.position
+    };
+  }
+
+  if (type === "addEdge") {
+    return { type, source: action.source, target: action.target };
+  }
+
+  return { type };
+}
+
 async function proxyOutthread(path, method = "GET", body = undefined) {
   const headers = { authorization: `Bearer ${apiKey}` };
   if (body !== undefined) headers["content-type"] = "application/json";
@@ -143,31 +186,55 @@ async function replyToOutthread(requestId, payload) {
 }
 
 async function executeAction(action, projectId) {
-  if (!action || typeof action !== "object") {
+  const normalized = normalizeAction(action);
+  if (!normalized) {
     return false;
   }
 
-  if (action.type === "addNode") {
+  if (normalized.type === "clearMindmap") {
+    const response = await proxyOutthread(`/api/v1/projects/${projectId}/mindmap`, "DELETE");
+    log(`action-clearMindmap status=${response.status}`);
+    return response.ok;
+  }
+
+  if (normalized.type === "replaceMindmap") {
+    if (!normalized.mindmap) {
+      log("action-replaceMindmap missing-mindmap");
+      return false;
+    }
+
+    const response = await proxyOutthread(`/api/v1/projects/${projectId}/mindmap`, "PUT", normalized.mindmap);
+    log(`action-replaceMindmap status=${response.status}`);
+    return response.ok;
+  }
+
+  if (normalized.type === "deleteProject") {
+    const response = await proxyOutthread(`/api/v1/projects/${projectId}`, "DELETE");
+    log(`action-deleteProject status=${response.status}`);
+    return response.ok;
+  }
+
+  if (normalized.type === "addNode") {
     const response = await proxyOutthread(`/api/v1/projects/${projectId}/nodes`, "POST", {
-      label: action.label,
-      parentId: action.parentId,
-      description: action.description || "",
-      position: action.position || { x: 0, y: 0 }
+      label: normalized.label,
+      parentId: normalized.parentId,
+      description: normalized.description || "",
+      position: normalized.position || { x: 0, y: 0 }
     });
-    log(`action-addNode label="${action.label}" parent=${action.parentId} status=${response.status}`);
+    log(`action-addNode label="${normalized.label}" parent=${normalized.parentId} status=${response.status}`);
     return response.ok;
   }
 
-  if (action.type === "addEdge") {
+  if (normalized.type === "addEdge") {
     const response = await proxyOutthread(`/api/v1/projects/${projectId}/edges`, "POST", {
-      source: action.source,
-      target: action.target
+      source: normalized.source,
+      target: normalized.target
     });
-    log(`action-addEdge source=${action.source} target=${action.target} status=${response.status}`);
+    log(`action-addEdge source=${normalized.source} target=${normalized.target} status=${response.status}`);
     return response.ok;
   }
 
-  log(`action-unknown type=${action.type}`);
+  log(`action-unknown type=${normalized.type}`);
   return false;
 }
 
